@@ -1,0 +1,11 @@
+# Windows system files
+Thumbs.db
+desktop.ini
+
+# AutoHotkey temporary files
+*.tmp
+*.log
+
+# Editor folders
+.vscode/
+.idea/
