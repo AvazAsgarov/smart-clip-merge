@@ -7,17 +7,27 @@
     
     A smart clipboard utility for AI-assisted development.
     Groups copied text and images within a sliding time window and pastes them
-    sequentially when pasting (Ctrl+V) inside Claude Desktop, VS Code, and Antigravity.
+    sequentially when pasting (Ctrl+Shift+V) inside Claude Desktop, VS Code, and Antigravity.
     
-    GitHub: https://github.com/avaza/smart-clip-merge
+    GitHub: https://github.com/AvazAsgarov/smart-clip-merge
 ================================================================================
 */
 
 ; --- Configuration Settings ---
-global TimeThreshold := 50000   ; Time window in milliseconds (50 seconds)
-global TextSeparator := "`n`n"  ; Separator used between consecutive text blocks (blank line)
-global TextPasteDelay := 150    ; Delay (ms) after pasting text to allow the app to process
-global ImagePasteDelay := 450   ; Delay (ms) after pasting images/files to allow the app to upload
+global TimeThreshold := 50000       ; Time window in milliseconds (50 seconds)
+global TextSeparator := "`n`n"      ; Separator used between consecutive text blocks (blank line)
+global TextPasteDelay := 150        ; Delay (ms) after pasting text to allow the app to process
+global ImagePasteDelay := 450       ; Delay (ms) after pasting images/files to allow the app to upload
+global ClipboardRestoreDelay := 100 ; Delay (ms) after restoring the original clipboard once pasting finishes
+
+; --- Capture-Detection Thresholds ---
+; A clipboard change is only captured if it lines up with a recent user action within one
+; of these windows (ms). This filters out silent background updates from other applications.
+global CopyActionWindow := 1500  ; Max age of a copy hotkey (Ctrl+C/X/Ins, Shift+Del) to count as user-initiated
+global ClickActionWindow := 2000 ; Max age of a left click to accept text (e.g. a web "Copy Code" button)
+global ScreenshotWindow := 15000 ; Max age of a screenshot key (PrtSc, Win+Shift+S) to accept binary data
+global RightClickWindow := 5000  ; Max age of a right click to accept binary data (context-menu copy)
+global TransactionWindow := 350  ; Updates closer together than this are treated as one clipboard transaction
 
 ; --- Internal State Variables ---
 global ClipHistory := []
@@ -78,7 +88,9 @@ A_TrayMenu.Add("Exit", (*) => ExitApp())
 ConfigureStartupMenu()
 
 /**
- * Checks the registry status for Startup and registers the script automatically on first run.
+ * Reflects the current Windows Startup registration in the tray menu.
+ * Opt-in by design: the script never adds itself to startup automatically. It only
+ * mirrors an existing registration and keeps its stored path current if the script moved.
  */
 ConfigureStartupMenu() {
     global StartupRegKey, StartupValueName
@@ -86,22 +98,16 @@ ConfigureStartupMenu() {
     try {
         startupVal := RegRead(StartupRegKey, StartupValueName)
     }
-    
-    if (startupVal == "") {
-        ; Write to registry by default so it runs automatically at boot out-of-the-box
-        try {
-            RegWrite('"' A_ScriptFullPath '"', "REG_SZ", StartupRegKey, StartupValueName)
-            A_TrayMenu.Check("Run at Startup")
-        }
-    } else {
-        ; If path changed, update it. Always keep menu checked.
-        if (startupVal != '"' A_ScriptFullPath '"') {
-            try {
-                RegWrite('"' A_ScriptFullPath '"', "REG_SZ", StartupRegKey, StartupValueName)
-            }
-        }
-        A_TrayMenu.Check("Run at Startup")
+
+    ; Not registered: leave "Run at Startup" unchecked and do not touch the registry.
+    if (startupVal == "")
+        return
+
+    ; Already registered by the user: refresh the stored path if the script has moved.
+    if (startupVal != '"' A_ScriptFullPath '"') {
+        try RegWrite('"' A_ScriptFullPath '"', "REG_SZ", StartupRegKey, StartupValueName)
     }
+    A_TrayMenu.Check("Run at Startup")
 }
 
 /**
@@ -133,67 +139,77 @@ OnClipboardChange ClipChanged
 ClipChanged(Type) {
     global IsScriptChanging, ClipHistory, LastCopyTime, TimeThreshold
     global LastUserCopyTime, LastUserScreenshotTime, LastUserRightClickTime, LastUserLeftClickTime
-    
+    global CopyActionWindow, ClickActionWindow, ScreenshotWindow, RightClickWindow, TransactionWindow
+
     ; Ignore changes triggered by the script itself during paste operations
     if (IsScriptChanging)
         return
-        
+
     currentTime := A_TickCount
+
+    ; Guard against A_TickCount's 32-bit wraparound (~49.7 days of uptime). Without this the
+    ; elapsed-time math would go negative and scramble the grouping/dedup logic. On wrap we
+    ; flush the group and push the interaction timers into the past so this particular event
+    ; is treated as a background update (rejected) rather than a fresh user action.
+    if (currentTime < LastCopyTime) {
+        ClipHistory := []
+        LastCopyTime := currentTime
+        LastUserCopyTime := LastUserScreenshotTime := LastUserRightClickTime := LastUserLeftClickTime := currentTime - TimeThreshold
+    }
+
     elapsed := currentTime - LastCopyTime
-    
+
     ; Calculate elapsed times since user copy/interaction events
     elapsedCopy := currentTime - LastUserCopyTime
     elapsedScreenshot := currentTime - LastUserScreenshotTime
     elapsedRightClick := currentTime - LastUserRightClickTime
     elapsedLeftClick := currentTime - LastUserLeftClickTime
-    
+
     ; If the sliding time window has elapsed, flush the previous group
     if (ClipHistory.Length > 0 && elapsed > TimeThreshold) {
         ClipHistory := []
     }
-    
+
     ; Extract and store the data based on clipboard content type
     if (Type == 1) {
         clipData := A_Clipboard
-        
+
         ; Detect if the copied text is a Windows file path (e.g. C:\path or \\server)
         isFilePath := (RegExMatch(clipData, "^[A-Za-z]:\\") || RegExMatch(clipData, "^\\\\")) && !InStr(clipData, "`n")
-        
+
         if (isFilePath) {
             ; File paths are ONLY allowed if explicitly copied via hotkey (Ctrl+C, etc.)
             ; Discards silent background updates like Snipping Tool recording paths
-            if (elapsedCopy > 1500) {
+            if (elapsedCopy > CopyActionWindow) {
                 return
             }
         } else {
             ; Normal text is allowed if copied via hotkey OR if a mouse click occurred recently (e.g. web "Copy Code" button)
-            if (elapsedCopy > 1500 && elapsedLeftClick > 2000) {
+            if (elapsedCopy > CopyActionWindow && elapsedLeftClick > ClickActionWindow) {
                 return
             }
         }
     } else if (Type == 2) {
         clipData := ClipboardAll()
-        
+
         ; Binary data (images/files) is only allowed if user copied via hotkey, screenshot, or right-click menu
         ; Discards automatic background file updates (like Snipping Tool recording file drops)
-        if (elapsedCopy > 1500 && elapsedScreenshot > 15000 && elapsedRightClick > 5000) {
+        if (elapsedCopy > CopyActionWindow && elapsedScreenshot > ScreenshotWindow && elapsedRightClick > RightClickWindow) {
             return
         }
     } else {
         return ; Ignore empty or unsupported formats
     }
-    
+
     ; Prevent duplicate/conflict items from rapid consecutive system updates (e.g. double triggers, Excel formats)
     if (ClipHistory.Length > 0) {
-        lastIndex := ClipHistory.Length
-        lastItem := ClipHistory[lastIndex]
-        
-        ; If updates occur within a short interval (< 350ms), they are part of the same clipboard update transaction
-        if (elapsed < 350) {
+        lastItem := ClipHistory[ClipHistory.Length]
+
+        ; If updates occur within a short interval, they are part of the same clipboard update transaction
+        if (elapsed < TransactionWindow) {
             if (Type == 2 && lastItem.type == 1) {
                 ; Replace text representation (like file path) with the richer binary format (the actual file/image)
-                ClipHistory[lastIndex] := { type: Type, data: clipData, time: currentTime }
-                LastCopyTime := currentTime
+                ReplaceLastItem(Type, clipData, currentTime)
                 return
             }
             if (Type == 1 && lastItem.type == 2) {
@@ -202,21 +218,16 @@ ClipChanged(Type) {
             }
             if (Type == 1 && lastItem.type == 1) {
                 ; If both are text and identical, discard. Otherwise, keep the latest version.
-                if (clipData == lastItem.data) {
+                if (clipData == lastItem.data)
                     return
-                }
-                ClipHistory[lastIndex] := { type: Type, data: clipData, time: currentTime }
-                LastCopyTime := currentTime
+                ReplaceLastItem(Type, clipData, currentTime)
                 return
             }
             if (Type == 2 && lastItem.type == 2) {
-                ; If both are binary and identical (e.g. duplicate screenshots), discard.
-                if (BuffersAreEqual(clipData, lastItem.data)) {
+                ; If both are binary and identical (e.g. duplicate screenshots), discard; otherwise replace.
+                if (BuffersAreEqual(clipData, lastItem.data))
                     return
-                }
-                ; Otherwise, replace last binary with new binary
-                ClipHistory[lastIndex] := { type: Type, data: clipData, time: currentTime }
-                LastCopyTime := currentTime
+                ReplaceLastItem(Type, clipData, currentTime)
                 return
             }
         } else {
@@ -229,9 +240,23 @@ ClipChanged(Type) {
             }
         }
     }
-    
+
     ; Add the new item to our sliding window queue
     ClipHistory.Push({ type: Type, data: clipData, time: currentTime })
+    LastCopyTime := currentTime
+}
+
+/**
+ * Replaces the most recent item in the clip history with a newer capture and refreshes the
+ * group timer. Used when a later clipboard format supersedes an earlier one within the same
+ * copy transaction (e.g. a file's binary data arriving just after its text path).
+ * @param Type Clipboard content type (1 = Text, 2 = Binary).
+ * @param clipData The new clipboard data to store.
+ * @param currentTime The A_TickCount timestamp of this update.
+ */
+ReplaceLastItem(Type, clipData, currentTime) {
+    global ClipHistory, LastCopyTime
+    ClipHistory[ClipHistory.Length] := { type: Type, data: clipData, time: currentTime }
     LastCopyTime := currentTime
 }
 
@@ -247,28 +272,31 @@ BuffersAreEqual(buf1, buf2) {
     return DllCall("Ntdll.dll\RtlCompareMemory", "Ptr", buf1.Ptr, "Ptr", buf2.Ptr, "UPtr", buf1.Size, "UPtr") == buf1.Size
 }
 
-; --- Context-Specific Hotkey (Only intercepts Ctrl+V in target AI/Code applications) ---
+; --- Context-Specific Hotkey (Only intercepts Ctrl+Shift+V in target AI/Code applications) ---
 #HotIf WinActive("ahk_exe Claude.exe") || WinActive("ahk_exe Code.exe") || WinActive("ahk_exe Antigravity.exe")
 $^+v:: {
-    global ClipHistory, IsScriptChanging, TextSeparator, TextPasteDelay, ImagePasteDelay
-    
-    ; If there is only 0 or 1 item in the queue, fallback to default paste behavior
+    global ClipHistory, IsScriptChanging, TextSeparator, TextPasteDelay, ImagePasteDelay, ClipboardRestoreDelay
+
+    ; If there is only 0 or 1 item in the queue, fall back to default paste behavior
     if (ClipHistory.Length <= 1) {
         Send "^v"
         return
     }
-    
+
     ; Start the group pasting process
     IsScriptChanging := true
-    
+    clipSaved := false
+    originalClip := ""
+
     try {
         ; Backup the current clipboard state to restore it later
         originalClip := ClipboardAll()
-        
+        clipSaved := true
+
         ; Process the queue to merge consecutive text blocks together
         pasteQueue := []
         currentText := ""
-        
+
         for item in ClipHistory {
             if (item.type == 1) {
                 if (currentText != "") {
@@ -285,36 +313,32 @@ $^+v:: {
                 pasteQueue.Push(item)
             }
         }
-        
+
         ; Push any remaining text block
         if (currentText != "") {
             pasteQueue.Push({ type: 1, data: currentText })
         }
-        
+
         ; Paste each processed item sequentially
-        Loop pasteQueue.Length {
-            item := pasteQueue[A_Index]
-            
+        for item in pasteQueue {
             A_Clipboard := item.data
             Send "^v"
-            
+
             ; Wait for the application to register the paste before modifying the clipboard again
-            if (item.type == 2) {
-                Sleep ImagePasteDelay
-            } else {
-                Sleep TextPasteDelay
-            }
+            Sleep (item.type == 2 ? ImagePasteDelay : TextPasteDelay)
         }
-        
-        ; Restore the original clipboard state
-        A_Clipboard := originalClip
-        Sleep 100
-        
+
         ; Clear the history queue now that the group has been pasted
         ClipHistory := []
-        
+
     } finally {
-        ; Ensure script change flag is always reset to false
+        ; Always restore the user's original clipboard, even if a paste step threw, so we never
+        ; leave an internal queue item behind. Done before clearing IsScriptChanging so this
+        ; restore isn't recaptured as a new copy.
+        if (clipSaved) {
+            A_Clipboard := originalClip
+            Sleep ClipboardRestoreDelay
+        }
         IsScriptChanging := false
     }
 }

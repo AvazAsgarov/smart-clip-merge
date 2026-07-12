@@ -3,7 +3,7 @@
 > A lightweight Windows utility that groups your copied code, logs, and screenshots within a 50-second sliding window, pasting them as a single chronological block when you press `Ctrl+Shift+V` inside **Claude Desktop**, **VS Code**, or **Antigravity IDE**.
 
 <p align="center">
-  <a href="https://github.com/avaza/smart-clip-merge/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a> <img src="https://img.shields.io/badge/Platform-Windows-0078d7.svg" alt="Platform: Windows"> <img src="https://img.shields.io/badge/Language-AutoHotkey%20v2-green.svg" alt="Language: AutoHotkey v2">
+  <a href="https://github.com/AvazAsgarov/smart-clip-merge/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a> <img src="https://img.shields.io/badge/Platform-Windows-0078d7.svg" alt="Platform: Windows"> <img src="https://img.shields.io/badge/Language-AutoHotkey%20v2-green.svg" alt="Language: AutoHotkey v2">
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
   - Identical text copies are automatically deduplicated.
   - Duplicate screenshots/images are checked byte-for-byte using the Windows `RtlCompareMemory` API and discarded.
 - ⚡ **User-Only Captures**: Monitors copy hotkeys and mouse clicks. Discards silent system updates (like Snipping Tool video recording paths).
-- 🚀 **Autostart**: Integrates with Windows Startup via registry (toggleable directly from the system tray menu).
+- 🚀 **Autostart**: Optional Windows Startup integration via registry — **off by default**, enable it any time from the system tray menu.
 - 🪶 **Minimal Footprint**: Built on AutoHotkey v2, using under 3MB of RAM.
 
 ---
